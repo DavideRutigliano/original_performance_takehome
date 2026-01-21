@@ -147,96 +147,354 @@ class KernelBuilder:
             self.const_map[val] = addr
         return self.const_map[val]
 
-    def build_hash(self, val_hash_addr, tmp1, tmp2, hash_const_vecs):
-        slots = []
+    def build_hash_parallel(self, batches, hash_const_vecs):
+        instrs = []
         for hi, (op1, _, op2, op3, _) in enumerate(HASH_STAGES):
             val1_vec, val3_vec = hash_const_vecs[hi]
-            slots.append({"valu": [(op1, tmp1, val_hash_addr, val1_vec), (op3, tmp2, val_hash_addr, val3_vec)]})
-            slots.append({"valu": [(op2, val_hash_addr, tmp1, tmp2)]})
-        return slots
+            op1_op3_slots = []
+            op2_slots = []
+            for val_hash_addr, tmp1, tmp2 in batches:
+                op1_op3_slots.append((op1, tmp1, val_hash_addr, val1_vec))
+                op1_op3_slots.append((op3, tmp2, val_hash_addr, val3_vec))
+                op2_slots.append((op2, val_hash_addr, tmp1, tmp2))
+            instrs.append({"valu": op1_op3_slots})
+            instrs.append({"valu": op2_slots})
+        return instrs
 
     def build_kernel(
         self, forest_height: int, n_nodes: int, batch_size: int, rounds: int
     ):
-            """
-            Vectorized implementation of the kernel.
-            """
-            tmp1 = self.alloc_scratch("tmp1", VLEN)
-            tmp2 = self.alloc_scratch("tmp2", VLEN)
-            tmp3 = self.alloc_scratch("tmp3", VLEN)
-            init_vars = [
-                "rounds",
-                "n_nodes",
-                "batch_size",
-                "forest_height",
-                "forest_values_p",
-                "inp_indices_p",
-                "inp_values_p",
-            ]
-            for v in init_vars:
-                self.alloc_scratch(v, 1)
-            load_tmp = self.alloc_scratch("load_tmp")
-            for i, v in enumerate(init_vars):
-                self.add("load", ("const", load_tmp, i))
-                self.add("load", ("load", self.scratch[v], load_tmp))
-            zero_const_vec = self.alloc_scratch("zero_const_vec", VLEN)
-            self.add("valu", ("vbroadcast", zero_const_vec, self.scratch_const(0)))
-            one_const_vec = self.alloc_scratch("one_const_vec", VLEN)
-            self.add("valu", ("vbroadcast", one_const_vec, self.scratch_const(1)))
-            two_const_vec = self.alloc_scratch("two_const_vec", VLEN)
-            self.add("valu", ("vbroadcast", two_const_vec, self.scratch_const(2)))
-            n_nodes_vec = self.alloc_scratch("n_nodes_vec", VLEN)
-            self.add("valu", ("vbroadcast", n_nodes_vec, self.scratch["n_nodes"]))
-            hash_const_vecs = []
-            for _, val1, _, _, val3 in HASH_STAGES:
-                val1_vec = self.alloc_scratch(length=VLEN)
-                self.add("valu", ("vbroadcast", val1_vec, self.scratch_const(val1)))
-                val3_vec = self.alloc_scratch(length=VLEN)
-                self.add("valu", ("vbroadcast", val3_vec, self.scratch_const(val3)))
-                hash_const_vecs.append((val1_vec, val3_vec))
-            self.add("flow", ("pause",))
-            body = []
-            tmp_idx = self.alloc_scratch("tmp_idx", VLEN)
-            tmp_val = self.alloc_scratch("tmp_val", VLEN)
-            tmp_node_val = self.alloc_scratch("tmp_node_val", VLEN)
-            tmp_addr = self.alloc_scratch("tmp_addr")
-            tmp_addr2 = self.alloc_scratch("tmp_addr2")
-            tmp_addr_vec = self.alloc_scratch("tmp_addr_vec", VLEN)
-            forest_values_p_vec = self.alloc_scratch("forest_values_p_vec", VLEN)
-            tmp4 = self.alloc_scratch("tmp4", VLEN)
-            for round in range(rounds):
-                for i in range(0, batch_size, VLEN):
-                    i_const = self.scratch_const(i)
-                    body.append({
-                        "alu": [
-                            ("+", tmp_addr, self.scratch["inp_indices_p"], i_const, ),
-                            ("+", tmp_addr2, self.scratch["inp_values_p"], i_const, )
-                        ],
-                        "valu": [("vbroadcast", forest_values_p_vec, self.scratch["forest_values_p"], )],
-                    })
-                    body.append({"load": [("vload", tmp_idx, tmp_addr), ("vload", tmp_val, tmp_addr2)]})
-                    body.append({"valu": [
-                        ("+", tmp_addr_vec, forest_values_p_vec, tmp_idx),
-                        ("*", tmp4, tmp_idx, two_const_vec)
-                    ]})
-                    for vi in range(0, VLEN, 2):
-                        body.append({
+        """
+        Vectorized implementation of the kernel.
+        """
+        init_vars = [
+            "rounds",
+            "n_nodes",
+            "batch_size",
+            "forest_height",
+            "forest_values_p",
+            "inp_indices_p",
+            "inp_values_p",
+        ]
+        for v in init_vars:
+            self.alloc_scratch(v, 1)
+        load_tmp = self.alloc_scratch("load_tmp")
+        for i, v in enumerate(init_vars):
+            self.add("load", ("const", load_tmp, i))
+            self.add("load", ("load", self.scratch[v], load_tmp))
+
+        zero_const_vec = self.alloc_scratch("zero_const_vec", VLEN)
+        self.add("valu", ("vbroadcast", zero_const_vec, self.scratch_const(0)))
+        one_const_vec = self.alloc_scratch("one_const_vec", VLEN)
+        self.add("valu", ("vbroadcast", one_const_vec, self.scratch_const(1)))
+        two_const_vec = self.alloc_scratch("two_const_vec", VLEN)
+        self.add("valu", ("vbroadcast", two_const_vec, self.scratch_const(2)))
+        n_nodes_vec = self.alloc_scratch("n_nodes_vec", VLEN)
+        self.add("valu", ("vbroadcast", n_nodes_vec, self.scratch["n_nodes"]))
+
+        hash_const_vecs = []
+        for _, val1, _, _, val3 in HASH_STAGES:
+            val1_vec = self.alloc_scratch(length=VLEN)
+            self.add("valu", ("vbroadcast", val1_vec, self.scratch_const(val1)))
+            val3_vec = self.alloc_scratch(length=VLEN)
+            self.add("valu", ("vbroadcast", val3_vec, self.scratch_const(val3)))
+            hash_const_vecs.append((val1_vec, val3_vec))
+
+        self.add("flow", ("pause",))
+
+        body_instrs = []
+
+        # Allocate scratch for 3 parallel batches
+        tmp_idx_0 = self.alloc_scratch("tmp_idx_0", VLEN)
+        tmp_val_0 = self.alloc_scratch("tmp_val_0", VLEN)
+        tmp_node_val_0 = self.alloc_scratch("tmp_node_val_0", VLEN)
+        tmp_addr_0 = self.alloc_scratch("tmp_addr_0")
+        tmp_addr2_0 = self.alloc_scratch("tmp_addr2_0")
+        tmp_addr_vec_0 = self.alloc_scratch("tmp_addr_vec_0", VLEN)
+        tmp1_0 = self.alloc_scratch("tmp1_0", VLEN)
+        tmp2_0 = self.alloc_scratch("tmp2_0", VLEN)
+        tmp3_0 = self.alloc_scratch("tmp3_0", VLEN)
+        tmp4_0 = self.alloc_scratch("tmp4_0", VLEN)
+
+        tmp_idx_1 = self.alloc_scratch("tmp_idx_1", VLEN)
+        tmp_val_1 = self.alloc_scratch("tmp_val_1", VLEN)
+        tmp_node_val_1 = self.alloc_scratch("tmp_node_val_1", VLEN)
+        tmp_addr_1 = self.alloc_scratch("tmp_addr_1")
+        tmp_addr2_1 = self.alloc_scratch("tmp_addr2_1")
+        tmp_addr_vec_1 = self.alloc_scratch("tmp_addr_vec_1", VLEN)
+        tmp1_1 = self.alloc_scratch("tmp1_1", VLEN)
+        tmp2_1 = self.alloc_scratch("tmp2_1", VLEN)
+        tmp3_1 = self.alloc_scratch("tmp3_1", VLEN)
+        tmp4_1 = self.alloc_scratch("tmp4_1", VLEN)
+
+        tmp_idx_2 = self.alloc_scratch("tmp_idx_2", VLEN)
+        tmp_val_2 = self.alloc_scratch("tmp_val_2", VLEN)
+        tmp_node_val_2 = self.alloc_scratch("tmp_node_val_2", VLEN)
+        tmp_addr_2 = self.alloc_scratch("tmp_addr_2")
+        tmp_addr2_2 = self.alloc_scratch("tmp_addr2_2")
+        tmp_addr_vec_2 = self.alloc_scratch("tmp_addr_vec_2", VLEN)
+        tmp1_2 = self.alloc_scratch("tmp1_2", VLEN)
+        tmp2_2 = self.alloc_scratch("tmp2_2", VLEN)
+        tmp3_2 = self.alloc_scratch("tmp3_2", VLEN)
+        tmp4_2 = self.alloc_scratch("tmp4_2", VLEN)
+
+        forest_values_p_vec = self.alloc_scratch("forest_values_p_vec", VLEN)
+
+        for round in range(rounds):
+            unrolled_limit = batch_size // (VLEN * 3) * (VLEN * 3)
+
+            # Main loop unrolled 3x
+            if batch_size >= VLEN * 3:
+                for i in range(0, unrolled_limit, VLEN * 3):
+                    i_const_0 = self.scratch_const(i)
+                    i_const_1 = self.scratch_const(i + VLEN)
+                    i_const_2 = self.scratch_const(i + VLEN * 2)
+
+                    body_instrs.append(
+                        {
+                            "alu": [
+                                ("+", tmp_addr_0, self.scratch["inp_indices_p"], i_const_0),
+                                ("+", tmp_addr2_0, self.scratch["inp_values_p"], i_const_0),
+                                ("+", tmp_addr_1, self.scratch["inp_indices_p"], i_const_1),
+                                ("+", tmp_addr2_1, self.scratch["inp_values_p"], i_const_1),
+                                ("+", tmp_addr_2, self.scratch["inp_indices_p"], i_const_2),
+                                ("+", tmp_addr2_2, self.scratch["inp_values_p"], i_const_2),
+                            ],
+                            "valu": [
+                                ("vbroadcast", forest_values_p_vec, self.scratch["forest_values_p"])
+                            ],
+                        }
+                    )
+                    body_instrs.append(
+                        {
                             "load": [
-                                ("load_offset", tmp_node_val, tmp_addr_vec, vi),
-                                ("load_offset", tmp_node_val, tmp_addr_vec, vi + 1)
+                                ("vload", tmp_idx_0, tmp_addr_0),
+                                ("vload", tmp_val_0, tmp_addr2_0),
                             ]
-                        })
-                    body.append({"valu": [("^", tmp_val, tmp_val, tmp_node_val)]})
-                    body.extend(self.build_hash(tmp_val, tmp1, tmp2, hash_const_vecs))
-                    body.append({"valu": [("%", tmp1, tmp_val, two_const_vec)]})
-                    body.append({"valu": [("==", tmp1, tmp1, zero_const_vec)]})
-                    body.append({"flow": [("vselect", tmp3, tmp1, one_const_vec, two_const_vec)]})
-                    body.append({"valu": [("+", tmp_idx, tmp4, tmp3)]})
-                    body.append({"valu": [("<", tmp1, tmp_idx, n_nodes_vec)]})
-                    body.append({"flow": [("vselect", tmp_idx, tmp1, tmp_idx, zero_const_vec)]})
-                    body.append({"store": [("vstore", tmp_addr, tmp_idx), ("vstore", tmp_addr2, tmp_val)] })
-            self.instrs.extend(body)
-            self.instrs.append({"flow": [("pause",)]})
+                        }
+                    )
+                    body_instrs.append(
+                        {
+                            "load": [
+                                ("vload", tmp_idx_1, tmp_addr_1),
+                                ("vload", tmp_val_1, tmp_addr2_1),
+                            ]
+                        }
+                    )
+                    body_instrs.append(
+                        {
+                            "load": [
+                                ("vload", tmp_idx_2, tmp_addr_2),
+                                ("vload", tmp_val_2, tmp_addr2_2),
+                            ],
+                            "valu": [
+                                ("+", tmp_addr_vec_0, forest_values_p_vec, tmp_idx_0),
+                                ("*", tmp4_0, tmp_idx_0, two_const_vec),
+                            ],
+                        }
+                    )
+                    body_instrs.append(
+                        {
+                            "valu": [
+                                ("+", tmp_addr_vec_1, forest_values_p_vec, tmp_idx_1),
+                                ("*", tmp4_1, tmp_idx_1, two_const_vec),
+                            ]
+                        }
+                    )
+                    body_instrs.append(
+                        {
+                            "valu": [
+                                ("+", tmp_addr_vec_2, forest_values_p_vec, tmp_idx_2),
+                                ("*", tmp4_2, tmp_idx_2, two_const_vec),
+                            ]
+                        }
+                    )
+
+                    for vi in range(0, VLEN, 2):
+                        body_instrs.append(
+                            {
+                                "load": [
+                                    ("load_offset", tmp_node_val_0, tmp_addr_vec_0, vi),
+                                    ("load_offset", tmp_node_val_0, tmp_addr_vec_0, vi + 1),
+                                ]
+                            }
+                        )
+                    for vi in range(0, VLEN, 2):
+                        body_instrs.append(
+                            {
+                                "load": [
+                                    ("load_offset", tmp_node_val_1, tmp_addr_vec_1, vi),
+                                    ("load_offset", tmp_node_val_1, tmp_addr_vec_1, vi + 1),
+                                ]
+                            }
+                        )
+                    for vi in range(0, VLEN, 2):
+                        body_instrs.append(
+                            {
+                                "load": [
+                                    ("load_offset", tmp_node_val_2, tmp_addr_vec_2, vi),
+                                    ("load_offset", tmp_node_val_2, tmp_addr_vec_2, vi + 1),
+                                ]
+                            }
+                        )
+
+                    body_instrs.append(
+                        {
+                            "valu": [
+                                ("^", tmp_val_0, tmp_val_0, tmp_node_val_0),
+                                ("^", tmp_val_1, tmp_val_1, tmp_node_val_1),
+                                ("^", tmp_val_2, tmp_val_2, tmp_node_val_2),
+                            ]
+                        }
+                    )
+                    body_instrs.extend(
+                        self.build_hash_parallel(
+                            [
+                                (tmp_val_0, tmp1_0, tmp2_0),
+                                (tmp_val_1, tmp1_1, tmp2_1),
+                                (tmp_val_2, tmp1_2, tmp2_2),
+                            ],
+                            hash_const_vecs,
+                        )
+                    )
+
+                    body_instrs.append(
+                        {
+                            "valu": [
+                                ("%", tmp1_0, tmp_val_0, two_const_vec),
+                                ("%", tmp1_1, tmp_val_1, two_const_vec),
+                                ("%", tmp1_2, tmp_val_2, two_const_vec),
+                            ]
+                        }
+                    )
+                    body_instrs.append(
+                        {
+                            "valu": [
+                                ("==", tmp1_0, tmp1_0, zero_const_vec),
+                                ("==", tmp1_1, tmp1_1, zero_const_vec),
+                                ("==", tmp1_2, tmp1_2, zero_const_vec),
+                            ]
+                        }
+                    )
+                    body_instrs.append(
+                        {"flow": [("vselect", tmp3_0, tmp1_0, one_const_vec, two_const_vec)]}
+                    )
+                    body_instrs.append(
+                        {"flow": [("vselect", tmp3_1, tmp1_1, one_const_vec, two_const_vec)]}
+                    )
+                    body_instrs.append(
+                        {"flow": [("vselect", tmp3_2, tmp1_2, one_const_vec, two_const_vec)]}
+                    )
+                    body_instrs.append(
+                        {
+                            "valu": [
+                                ("+", tmp_idx_0, tmp4_0, tmp3_0),
+                                ("+", tmp_idx_1, tmp4_1, tmp3_1),
+                                ("+", tmp_idx_2, tmp4_2, tmp3_2),
+                            ]
+                        }
+                    )
+                    body_instrs.append(
+                        {
+                            "valu": [
+                                ("<", tmp1_0, tmp_idx_0, n_nodes_vec),
+                                ("<", tmp1_1, tmp_idx_1, n_nodes_vec),
+                                ("<", tmp1_2, tmp_idx_2, n_nodes_vec),
+                            ]
+                        }
+                    )
+                    body_instrs.append(
+                        {"flow": [("vselect", tmp_idx_0, tmp1_0, tmp_idx_0, zero_const_vec)]}
+                    )
+                    body_instrs.append(
+                        {"flow": [("vselect", tmp_idx_1, tmp1_1, tmp_idx_1, zero_const_vec)]}
+                    )
+                    body_instrs.append(
+                        {"flow": [("vselect", tmp_idx_2, tmp1_2, tmp_idx_2, zero_const_vec)]}
+                    )
+                    body_instrs.append(
+                        {
+                            "store": [
+                                ("vstore", tmp_addr_0, tmp_idx_0),
+                                ("vstore", tmp_addr2_0, tmp_val_0),
+                            ]
+                        }
+                    )
+                    body_instrs.append(
+                        {
+                            "store": [
+                                ("vstore", tmp_addr_1, tmp_idx_1),
+                                ("vstore", tmp_addr2_1, tmp_val_1),
+                            ]
+                        }
+                    )
+                    body_instrs.append(
+                        {
+                            "store": [
+                                ("vstore", tmp_addr_2, tmp_idx_2),
+                                ("vstore", tmp_addr2_2, tmp_val_2),
+                            ]
+                        }
+                    )
+            
+            # Cleanup loop for remaining batches
+            for i in range(unrolled_limit, batch_size, VLEN):
+                i_const = self.scratch_const(i)
+                body_instrs.append(
+                    {
+                        "alu": [
+                            ("+", tmp_addr_0, self.scratch["inp_indices_p"], i_const),
+                            ("+", tmp_addr2_0, self.scratch["inp_values_p"], i_const),
+                        ],
+                        "valu": [
+                            ("vbroadcast", forest_values_p_vec, self.scratch["forest_values_p"])
+                        ],
+                    }
+                )
+                body_instrs.append(
+                    {"load": [("vload", tmp_idx_0, tmp_addr_0), ("vload", tmp_val_0, tmp_addr2_0)]}
+                )
+                body_instrs.append(
+                    {
+                        "valu": [
+                            ("+", tmp_addr_vec_0, forest_values_p_vec, tmp_idx_0),
+                            ("*", tmp4_0, tmp_idx_0, two_const_vec),
+                        ]
+                    }
+                )
+                for vi in range(0, VLEN, 2):
+                    body_instrs.append(
+                        {
+                            "load": [
+                                ("load_offset", tmp_node_val_0, tmp_addr_vec_0, vi),
+                                ("load_offset", tmp_node_val_0, tmp_addr_vec_0, vi + 1),
+                            ]
+                        }
+                    )
+                body_instrs.append({"valu": [("^", tmp_val_0, tmp_val_0, tmp_node_val_0)]})
+                body_instrs.extend(
+                    self.build_hash_parallel(
+                        [(tmp_val_0, tmp1_0, tmp2_0)],
+                        hash_const_vecs,
+                    )
+                )
+                body_instrs.append({"valu": [("%", tmp1_0, tmp_val_0, two_const_vec)]})
+                body_instrs.append({"valu": [("==", tmp1_0, tmp1_0, zero_const_vec)]})
+                body_instrs.append({"flow": [("vselect", tmp3_0, tmp1_0, one_const_vec, two_const_vec)]})
+                body_instrs.append({"valu": [("+", tmp_idx_0, tmp4_0, tmp3_0)]})
+                body_instrs.append({"valu": [("<", tmp1_0, tmp_idx_0, n_nodes_vec)]})
+                body_instrs.append({"flow": [("vselect", tmp_idx_0, tmp1_0, tmp_idx_0, zero_const_vec)]})
+                body_instrs.append(
+                    {
+                        "store": [
+                            ("vstore", tmp_addr_0, tmp_idx_0),
+                            ("vstore", tmp_addr2_0, tmp_val_0),
+                        ]
+                    }
+                )
+
+        self.instrs.extend(body_instrs)
+        self.instrs.append({"flow": [("pause",)]})
 
 BASELINE = 147734
 
