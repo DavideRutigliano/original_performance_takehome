@@ -138,41 +138,59 @@ class Scheduler:
     
     def __init__(self, instructions: list):
         self.instructions = instructions
-        self.scheduled = set()
+        self.n = len(instructions)
         self.result = []
     
-    def get_ready_instructions(self):
-        ready = []
-        for instr in self.instructions:
-            if instr.id in self.scheduled:
-                continue
-            if all(dep.id in self.scheduled for dep in instr.dependencies):
-                ready.append(instr)
-        return ready
-    
     def schedule(self):
-        while len(self.scheduled) < len(self.instructions):
-            ready = self.get_ready_instructions()
-            if not ready:
-                raise RuntimeError("Deadlock detected in scheduling")
+        if not self.instructions:
+            return []
+        
+        # Build dependency counts and reverse edges
+        dep_count = [0] * self.n
+        dependents = [[] for _ in range(self.n)]
+        
+        for instr in self.instructions:
+            dep_count[instr.id] = len(instr.dependencies)
+            for dep in instr.dependencies:
+                dependents[dep.id].append(instr.id)
+        
+        # Ready queue: instructions with no unsatisfied dependencies
+        ready = [instr for instr in self.instructions if dep_count[instr.id] == 0]
+        scheduled = [False] * self.n
+        
+        # Priority: scarce resources first (lower slot limit = higher priority)
+        priority_key = {e: SLOT_LIMITS.get(e, 1) for e in SLOT_LIMITS}
+        
+        while ready:
+            # Sort by engine scarcity
+            ready.sort(key=lambda x: priority_key.get(x.engine, 999))
             
             current_bundle = defaultdict(list)
             slots_used = defaultdict(int)
+            still_ready = []
+            newly_scheduled = []
             
-            def priority(instr):
-                return SLOT_LIMITS.get(instr.engine, 1)
-            
-            ready_sorted = sorted(ready, key=priority)
-            
-            for instr in ready_sorted:
+            for instr in ready:
                 engine = instr.engine
-                if slots_used[engine] < SLOT_LIMITS.get(engine, 1):
+                limit = SLOT_LIMITS.get(engine, 1)
+                if slots_used[engine] < limit:
                     current_bundle[engine].append(instr.slot)
                     slots_used[engine] += 1
-                    self.scheduled.add(instr.id)
+                    scheduled[instr.id] = True
+                    newly_scheduled.append(instr.id)
+                else:
+                    still_ready.append(instr)
             
             if current_bundle:
                 self.result.append(dict(current_bundle))
+            
+            # Update ready queue with newly unblocked instructions
+            ready = still_ready
+            for iid in newly_scheduled:
+                for dep_id in dependents[iid]:
+                    dep_count[dep_id] -= 1
+                    if dep_count[dep_id] == 0 and not scheduled[dep_id]:
+                        ready.append(self.instructions[dep_id])
         
         return self.result
 
@@ -251,19 +269,6 @@ class KernelBuilder:
             val3_vec = self.alloc_scratch(f'hash_val3_vec_s{i}', VLEN)
             hash_const_vecs.append((val1_vec, val3_vec))
 
-        tmp_idx_a, tmp_val_a, tmp_node_val_a, tmp_addr_vec_a = [self.alloc_scratch(n, VLEN) for n in ["tmp_idx_a", "tmp_val_a", "tmp_node_val_a", "tmp_addr_vec_a"]]
-        tmp_idx_b, tmp_val_b, tmp_node_val_b, tmp_addr_vec_b = [self.alloc_scratch(n, VLEN) for n in ["tmp_idx_b", "tmp_val_b", "tmp_node_val_b", "tmp_addr_vec_b"]]
-        
-        hash_tmps_a = [[self.alloc_scratch(f'hash_tmp_{i}_s{j}_a', VLEN) for i in range(2)] for j in range(len(HASH_STAGES))]
-        hash_tmps_b = [[self.alloc_scratch(f'hash_tmp_{i}_s{j}_b', VLEN) for i in range(2)] for j in range(len(HASH_STAGES))]
-
-        branch_tmp1_a = self.alloc_scratch('branch_tmp1_a', VLEN)
-        branch_tmp2_a = self.alloc_scratch('branch_tmp2_a', VLEN)
-        branch_tmp3_a = self.alloc_scratch('branch_tmp3_a', VLEN)
-        branch_tmp1_b = self.alloc_scratch('branch_tmp1_b', VLEN)
-        branch_tmp2_b = self.alloc_scratch('branch_tmp2_b', VLEN)
-        branch_tmp3_b = self.alloc_scratch('branch_tmp3_b', VLEN)
-
         forest_values_p_vec = self.alloc_scratch("forest_values_p_vec", VLEN)
         i_consts = [self.alloc_scratch(f'i_const_{i}', 1) for i in range(0, batch_size, VLEN)]
         num_batches = len(i_consts)
@@ -304,72 +309,87 @@ class KernelBuilder:
         self._flush_pending()
         self.add("flow", ("pause",))
 
-        # Main computation loop
-        for r in range(rounds):
-            if num_batches == 0:
-                continue
+        if num_batches == 0:
+            self.add("flow", ("pause",))
+            return
 
-            for i in range(1, num_batches):
-                self.add_pending("alu", ("+", tmp_addr_idx_lds[i], self.scratch["inp_indices_p"], i_consts[i]))
-                self.add_pending("alu", ("+", tmp_addr_val_lds[i], self.scratch["inp_values_p"], i_consts[i]))
+        # Pre-compute ALL batch addresses once
+        for i in range(num_batches):
+            self.add_pending("alu", ("+", tmp_addr_idx_lds[i], self.scratch["inp_indices_p"], i_consts[i]))
+            self.add_pending("alu", ("+", tmp_addr_val_lds[i], self.scratch["inp_values_p"], i_consts[i]))
 
-            self.add_pending("load", ("vload", tmp_idx_a, tmp_addr_idx_lds[0]))
-            self.add_pending("load", ("vload", tmp_val_a, tmp_addr_val_lds[0]))
-            self.add_pending("valu", ("+", tmp_addr_vec_a, forest_values_p_vec, tmp_idx_a))
+        # Each buffer needs: idx(8) + val(8) + node_val(8) + addr_vec(8) + hash_t1(8) + hash_t2(8) + branch(3*8=24) = 72 words
+        # Scratch size is 1536, we've used ~300 so far, leaving ~1200 for buffers = ~16 buffers
+        num_buffers = 10
+        
+        tmp_idx = [self.alloc_scratch(f"buf_idx_{i}", VLEN) for i in range(num_buffers)]
+        tmp_val = [self.alloc_scratch(f"buf_val_{i}", VLEN) for i in range(num_buffers)]
+        tmp_node_val = [self.alloc_scratch(f"buf_node_{i}", VLEN) for i in range(num_buffers)]
+        tmp_addr_vec = [self.alloc_scratch(f"buf_addr_{i}", VLEN) for i in range(num_buffers)]
+        # Reuse hash temps across stages (only need 2 per buffer, not 2 per stage)
+        hash_t1 = [self.alloc_scratch(f'buf_ht1_{b}', VLEN) for b in range(num_buffers)]
+        hash_t2 = [self.alloc_scratch(f'buf_ht2_{b}', VLEN) for b in range(num_buffers)]
+        branch_tmps = [[self.alloc_scratch(f'buf_branch_{b}_{i}', VLEN) for i in range(3)] for b in range(num_buffers)]
+
+        total_iterations = rounds * num_batches
+
+        # Prologue: start loading first buffers
+        for p in range(min(num_buffers, total_iterations)):
+            b_idx = p % num_batches
+            buf = p % num_buffers
+            self.add_pending("load", ("vload", tmp_idx[buf], tmp_addr_idx_lds[b_idx]))
+            self.add_pending("load", ("vload", tmp_val[buf], tmp_addr_val_lds[b_idx]))
+
+        # Main loop
+        for global_idx in range(total_iterations):
+            b_idx = global_idx % num_batches
+            buf = global_idx % num_buffers
             
+            curr_idx = tmp_idx[buf]
+            curr_val = tmp_val[buf]
+            curr_node_val = tmp_node_val[buf]
+            curr_addr_vec = tmp_addr_vec[buf]
+            t1 = hash_t1[buf]
+            t2 = hash_t2[buf]
+            curr_branch = branch_tmps[buf]
+
+            # Compute address and load node values
+            self.add_pending("valu", ("+", curr_addr_vec, forest_values_p_vec, curr_idx))
             for vi in range(VLEN):
-                self.add_pending("load", ("load_offset", tmp_node_val_a, tmp_addr_vec_a, vi))
+                self.add_pending("load", ("load_offset", curr_node_val, curr_addr_vec, vi))
 
-            for i_idx in range(num_batches):
-                is_a = (i_idx % 2 == 0)
-                curr_idx = tmp_idx_a if is_a else tmp_idx_b
-                curr_val = tmp_val_a if is_a else tmp_val_b
-                curr_node_val = tmp_node_val_a if is_a else tmp_node_val_b
-                next_idx = tmp_idx_b if is_a else tmp_idx_a
-                next_val = tmp_val_b if is_a else tmp_val_a
-                next_addr_vec = tmp_addr_vec_b if is_a else tmp_addr_vec_a
-                next_node_val = tmp_node_val_b if is_a else tmp_node_val_a
-                hash_tmps = hash_tmps_a if is_a else hash_tmps_b
-                branch_tmp1 = branch_tmp1_a if is_a else branch_tmp1_b
-                branch_tmp2 = branch_tmp2_a if is_a else branch_tmp2_b
-                branch_tmp3 = branch_tmp3_a if is_a else branch_tmp3_b
+            # XOR with node value
+            self.add_pending("valu", ("^", curr_val, curr_val, curr_node_val))
 
-                self.add_pending("valu", ("^", curr_val, curr_val, curr_node_val))
+            # Hash stages (reuse t1, t2 across stages - sequential dependency)
+            for i in range(len(HASH_STAGES)):
+                op1, _, op2, op3, _ = HASH_STAGES[i]
+                val1_vec, val3_vec = hash_const_vecs[i]
+                self.add_pending("valu", (op1, t1, curr_val, val1_vec))
+                self.add_pending("valu", (op3, t2, curr_val, val3_vec))
+                self.add_pending("valu", (op2, curr_val, t1, t2))
 
-                for i in range(len(HASH_STAGES)):
-                    op1, _, op2, op3, _ = HASH_STAGES[i]
-                    val1_vec, val3_vec = hash_const_vecs[i]
-                    tmp1, tmp2 = hash_tmps[i]
+            # Branch computation
+            self.add_pending("valu", ("&", curr_branch[0], curr_val, one_const_vec))
+            self.add_pending("valu", ("<<", curr_branch[1], curr_idx, one_const_vec))
+            self.add_pending("valu", ("+", curr_branch[2], curr_branch[0], one_const_vec))
+            self.add_pending("valu", ("+", curr_idx, curr_branch[1], curr_branch[2]))
+            self.add_pending("valu", ("<", curr_branch[0], curr_idx, n_nodes_vec))
+            self.add_pending("flow", ("vselect", curr_idx, curr_branch[0], curr_idx, zero_const_vec))
 
-                    self.add_pending("valu", (op1, tmp1, curr_val, val1_vec))
-                    self.add_pending("valu", (op3, tmp2, curr_val, val3_vec))
-                    
-                    if i == 0 and i_idx + 1 < num_batches:
-                        self.add_pending("load", ("vload", next_idx, tmp_addr_idx_lds[i_idx+1]))
-                        self.add_pending("load", ("vload", next_val, tmp_addr_val_lds[i_idx+1]))
-                    
-                    self.add_pending("valu", (op2, curr_val, tmp1, tmp2))
-                    
-                    if i == 1 and i_idx + 1 < num_batches:
-                        self.add_pending("valu", ("+", next_addr_vec, forest_values_p_vec, next_idx))
-                    
-                    if i > 1 and i_idx + 1 < num_batches:
-                        load_offset = i - 2
-                        if load_offset * 2 < VLEN:
-                            self.add_pending("load", ("load_offset", next_node_val, next_addr_vec, load_offset * 2))
-                            self.add_pending("load", ("load_offset", next_node_val, next_addr_vec, load_offset * 2 + 1))
+            # Store results
+            self.add_pending("store", ("vstore", tmp_addr_idx_lds[b_idx], curr_idx))
+            self.add_pending("store", ("vstore", tmp_addr_val_lds[b_idx], curr_val))
 
-                self.add_pending("valu", ("&", branch_tmp1, curr_val, one_const_vec))
-                self.add_pending("valu", ("<<", branch_tmp2, curr_idx, one_const_vec))
-                self.add_pending("valu", ("+", branch_tmp3, branch_tmp1, one_const_vec))
-                self.add_pending("valu", ("+", curr_idx, branch_tmp2, branch_tmp3))
-                self.add_pending("valu", ("<", branch_tmp1, curr_idx, n_nodes_vec))
-                self.add_pending("flow", ("vselect", curr_idx, branch_tmp1, curr_idx, zero_const_vec))
-                self.add_pending("store", ("vstore", tmp_addr_idx_lds[i_idx], curr_idx))
-                self.add_pending("store", ("vstore", tmp_addr_val_lds[i_idx], curr_val))
+            # Prefetch for iteration global_idx + num_buffers
+            next_global = global_idx + num_buffers
+            if next_global < total_iterations:
+                next_b = next_global % num_batches
+                next_buf = next_global % num_buffers
+                self.add_pending("load", ("vload", tmp_idx[next_buf], tmp_addr_idx_lds[next_b]))
+                self.add_pending("load", ("vload", tmp_val[next_buf], tmp_addr_val_lds[next_b]))
 
-            self._flush_pending()
-
+        self._flush_pending()
         self.add("flow", ("pause",))
 
 
@@ -432,7 +452,7 @@ class Tests(unittest.TestCase):
             assert inp.values == mem[mem[6] : mem[6] + len(inp.values)]
 
     def test_kernel_trace(self):
-        do_kernel_test(1, 2, 8, trace=True, prints=False)
+        do_kernel_test(1, 4, 128, trace=True, prints=False)
 
     def test_kernel_cycles(self):
         do_kernel_test(10, 16, 256)
