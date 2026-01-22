@@ -316,7 +316,7 @@ class KernelBuilder:
         batch_idx_vecs = [self.alloc_scratch(f"batch_idx_{i}", VLEN) for i in range(num_batches)]
         batch_val_vecs = [self.alloc_scratch(f"batch_val_{i}", VLEN) for i in range(num_batches)]
 
-        num_buffers = 8
+        num_buffers = 4
         
         tmp_node_val = [self.alloc_scratch(f"buf_node_{i}", VLEN) for i in range(num_buffers)]
         tmp_addr_vec = [self.alloc_scratch(f"buf_addr_{i}", VLEN) for i in range(num_buffers)]
@@ -324,44 +324,53 @@ class KernelBuilder:
         hash_t2 = [self.alloc_scratch(f'buf_ht2_{b}', VLEN) for b in range(num_buffers)]
         branch_tmps = [[self.alloc_scratch(f'buf_branch_{b}_{i}', VLEN) for i in range(3)] for b in range(num_buffers)]
         lookup_tmp1 = [self.alloc_scratch(f'lookup_t1_{b}', VLEN) for b in range(num_buffers)]
+        lookup_tmp2 = [[self.alloc_scratch(f'lookup_t2_{b}_{i}', VLEN) for i in range(4)] for b in range(num_buffers)]
 
-        alu_hash_t1 = self.alloc_scratch('alu_hash_t1', VLEN)
-        alu_hash_t2 = self.alloc_scratch('alu_hash_t2', VLEN)
+        five_const = self.alloc_scratch('five_const', 1)
+        five_const_vec = self.alloc_scratch("five_const_vec", VLEN)
+        self.add_pending("load", ("const", five_const, 5))
+        self.add_pending("valu", ("vbroadcast", five_const_vec, five_const))
 
-        def emit_hash(curr_val, t1, t2):
-            # Allocate scratch space for scalar temporaries
-            scalar_tmps = [self.alloc_scratch(f'scalar_tmp_{i}') for i in range(VLEN)]
+        alu_hash_t1 = [self.alloc_scratch(f'alu_hash_t1_{i}', VLEN) for i in range(2)]
+        alu_hash_t2 = [self.alloc_scratch(f'alu_hash_t2_{i}', VLEN) for i in range(2)]
 
-            for i in range(len(HASH_STAGES)):
-                op1, _, op2, op3, _ = HASH_STAGES[i]
-                val1_addr, val3_addr = hash_const_addrs[2*i], hash_const_addrs[2*i+1]
-                
-                # Use ALU for the first part of the hash on scalar values
-                for j in range(VLEN):
-                    self.add_pending("alu", (op1, scalar_tmps[j], curr_val + j, val1_addr))
-                
-                # Use VALU for the second part and combine
-                self.add_pending("valu", (op3, t2, curr_val, hash_const_vecs[i][1]))
-                for j in range(VLEN):
-                    self.add_pending("alu", (op2, curr_val + j, scalar_tmps[j], t2 + j))
-
-
-        def emit_next_idx(curr_val, curr_idx, curr_branch):
+        def emit_next_idx(curr_val, curr_idx, curr_branch, check_wrap):
+            # idx = 2*idx + (val&1) + 1 = 2*idx + 1 + (val&1)
+            # Reorder to reduce dependency chain: compute (val&1) early
             self.add_pending("valu", ("&", curr_branch[0], curr_val, one_const_vec))
             self.add_pending("valu", ("<<", curr_branch[1], curr_idx, one_const_vec))
-            self.add_pending("valu", ("+", curr_branch[2], curr_branch[0], one_const_vec))
-            self.add_pending("valu", ("+", curr_idx, curr_branch[1], curr_branch[2]))
-            self.add_pending("valu", ("<", curr_branch[0], curr_idx, n_nodes_vec))
-            self.add_pending("flow", ("vselect", curr_idx, curr_branch[0], curr_idx, zero_const_vec))
+            self.add_pending("valu", ("+", curr_branch[1], curr_branch[1], one_const_vec))  # 2*idx + 1
+            self.add_pending("valu", ("+", curr_idx, curr_branch[1], curr_branch[0]))       # + (val&1)
+            
+            if check_wrap:
+                # Use multiply instead of mask: idx * (idx < n_nodes)
+                self.add_pending("valu", ("<", curr_branch[0], curr_idx, n_nodes_vec))
+                self.add_pending("valu", ("*", curr_idx, curr_idx, curr_branch[0]))
         
         def emit_gather(curr_idx, curr_node_val, curr_addr_vec):
-            self.add_pending("valu", ("+", curr_addr_vec, forest_values_p_vec, curr_idx))
+            # Use ALU to compute addresses to save VALU slots
+            fp = self.scratch["forest_values_p"]
             for vi in range(VLEN):
+                self.add_pending("alu", ("+", curr_addr_vec + vi, fp, curr_idx + vi))
                 self.add_pending("load", ("load_offset", curr_node_val, curr_addr_vec, vi))
 
         def emit_lookup_level1(curr_idx, curr_node_val, lt1):
             self.add_pending("valu", ("==", lt1, curr_idx, one_const_vec))
             self.add_pending("flow", ("vselect", curr_node_val, lt1, cached_node_vecs[1], cached_node_vecs[2]))
+
+        def emit_lookup_level2(curr_idx, curr_node_val, tmps):
+            c1, c2, left, right = tmps
+            # c1 = idx < 5 (True for 3, 4)
+            self.add_pending("valu", ("<", c1, curr_idx, five_const_vec))
+            # c2 = idx & 1 (True for 3, 5; False for 4, 6)
+            self.add_pending("valu", ("&", c2, curr_idx, one_const_vec))
+            
+            # If c2 (odd), pick 3/5. Else (even), pick 4/6.
+            self.add_pending("flow", ("vselect", left, c2, cached_node_vecs[3], cached_node_vecs[4]))
+            self.add_pending("flow", ("vselect", right, c2, cached_node_vecs[5], cached_node_vecs[6]))
+            
+            # If c1 (<5), pick left. Else pick right.
+            self.add_pending("flow", ("vselect", curr_node_val, c1, left, right))
 
         # Load initial values for all batches
         for b_idx in range(num_batches):
@@ -375,6 +384,7 @@ class KernelBuilder:
         
         for r in range(rounds):
             level = r if r <= forest_height else (0 if r == wrap_round else r - wrap_round)
+            check_wrap = (level == forest_height)
             
             # Unrolled loop to manage the pipeline
             for b_start in range(0, num_batches, pipeline_depth):
@@ -394,32 +404,35 @@ class KernelBuilder:
                     elif level == 1:
                         emit_lookup_level1(curr_idx, curr_node_val, lookup_tmp1[buf])
                         self.add_pending("valu", ("^", curr_val, curr_val, curr_node_val))
+                    elif level == 2:
+                        emit_lookup_level2(curr_idx, curr_node_val, lookup_tmp2[buf])
+                        self.add_pending("valu", ("^", curr_val, curr_val, curr_node_val))
                     else:
                         emit_gather(curr_idx, curr_node_val, tmp_addr_vec[buf])
                         self.add_pending("valu", ("^", curr_val, curr_val, curr_node_val))
 
                 # 2. Pipelined Hash Phase: Interleave hash stages across batches
                 for stage in range(len(HASH_STAGES)):
-                    # Hybrid ALU/VALU hash computation.
-                    # With 4 batches in pipeline, we use ALU for 1 and VALU for 3,
-                    # which balances the workload between the 12 ALU and 6 VALU slots.
-                    
-                    # ALU part for the first batch in the pipeline
+                    op1, _, op2, op3, _ = HASH_STAGES[stage]
+                    val1_s_base = hash_const_addrs[2*stage]
+                    val3_s_base = hash_const_addrs[2*stage+1]
+                    val1_vec, val3_vec = hash_const_vecs[stage]
+
+                    # 1 ALU batch (reverted from 2)
                     if b_start < num_batches:
                         b_idx_alu = b_start
                         curr_val_alu = batch_val_vecs[b_idx_alu]
-                        op1, _, op2, op3, _ = HASH_STAGES[stage]
-                        val1_s = hash_const_addrs[2*stage]
-                        val3_s = hash_const_addrs[2*stage+1]
+                        t1 = alu_hash_t1[0]
+                        t2 = alu_hash_t2[0]
                         
                         for j in range(VLEN):
-                            self.add_pending('alu', (op1, alu_hash_t1 + j, curr_val_alu + j, val1_s))
-                            self.add_pending('alu', (op3, alu_hash_t2 + j, curr_val_alu + j, val3_s))
+                            self.add_pending('alu', (op1, t1 + j, curr_val_alu + j, val1_s_base))
+                            self.add_pending('alu', (op3, t2 + j, curr_val_alu + j, val3_s_base))
                         
                         for j in range(VLEN):
-                            self.add_pending('alu', (op2, curr_val_alu + j, alu_hash_t1 + j, alu_hash_t2 + j))
+                            self.add_pending('alu', (op2, curr_val_alu + j, t1 + j, t2 + j))
 
-                    # VALU part for the remaining batches in the pipeline
+                    # Remaining 3 batches on VALU
                     for i in range(1, pipeline_depth):
                         b_idx_valu = b_start + i
                         if b_idx_valu >= num_batches: continue
@@ -427,8 +440,6 @@ class KernelBuilder:
                         buf = b_idx_valu % num_buffers
                         curr_val_valu = batch_val_vecs[b_idx_valu]
                         
-                        op1, _, op2, op3, _ = HASH_STAGES[stage]
-                        val1_vec, val3_vec = hash_const_vecs[stage]
                         self.add_pending("valu", (op1, hash_t1[buf], curr_val_valu, val1_vec))
                         self.add_pending("valu", (op3, hash_t2[buf], curr_val_valu, val3_vec))
                         self.add_pending("valu", (op2, curr_val_valu, hash_t1[buf], hash_t2[buf]))
@@ -441,7 +452,7 @@ class KernelBuilder:
                     buf = b_idx % num_buffers
                     curr_idx = batch_idx_vecs[b_idx]
                     curr_val = batch_val_vecs[b_idx]
-                    emit_next_idx(curr_val, curr_idx, branch_tmps[buf])
+                    emit_next_idx(curr_val, curr_idx, branch_tmps[buf], check_wrap)
 
         # Store final results for all batches
         for b_idx in range(num_batches):
@@ -511,7 +522,7 @@ class Tests(unittest.TestCase):
             assert inp.values == mem[mem[6] : mem[6] + len(inp.values)]
 
     def test_kernel_trace(self):
-        do_kernel_test(1, 4, 16, trace=True, prints=False)
+        do_kernel_test(1, 4, 32, trace=True, prints=False)
 
     def test_kernel_cycles(self):
         do_kernel_test(10, 16, 256, trace=True)
