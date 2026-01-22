@@ -318,33 +318,26 @@ class KernelBuilder:
             self.add_pending("alu", ("+", tmp_addr_idx_lds[i], self.scratch["inp_indices_p"], i_consts[i]))
             self.add_pending("alu", ("+", tmp_addr_val_lds[i], self.scratch["inp_values_p"], i_consts[i]))
 
-        # Each buffer needs: idx(8) + val(8) + node_val(8) + addr_vec(8) + hash_t1(8) + hash_t2(8) + branch(3*8=24) = 72 words
-        # Scratch size is 1536, we've used ~300 so far, leaving ~1200 for buffers = ~16 buffers
-        num_buffers = 10
+        num_buffers = 16
         
         tmp_idx = [self.alloc_scratch(f"buf_idx_{i}", VLEN) for i in range(num_buffers)]
         tmp_val = [self.alloc_scratch(f"buf_val_{i}", VLEN) for i in range(num_buffers)]
         tmp_node_val = [self.alloc_scratch(f"buf_node_{i}", VLEN) for i in range(num_buffers)]
         tmp_addr_vec = [self.alloc_scratch(f"buf_addr_{i}", VLEN) for i in range(num_buffers)]
-        # Reuse hash temps across stages (only need 2 per buffer, not 2 per stage)
         hash_t1 = [self.alloc_scratch(f'buf_ht1_{b}', VLEN) for b in range(num_buffers)]
         hash_t2 = [self.alloc_scratch(f'buf_ht2_{b}', VLEN) for b in range(num_buffers)]
         branch_tmps = [[self.alloc_scratch(f'buf_branch_{b}_{i}', VLEN) for i in range(3)] for b in range(num_buffers)]
 
-        total_iterations = rounds * num_batches
+        # Cache root for round 0 optimization
+        root_scalar = self.alloc_scratch("root_scalar")
+        root_vec = self.alloc_scratch("root_vec", VLEN)
+        self.add_pending("load", ("load", root_scalar, self.scratch["forest_values_p"]))
+        self.add_pending("valu", ("vbroadcast", root_vec, root_scalar))
 
-        # Prologue: start loading first buffers
-        for p in range(min(num_buffers, total_iterations)):
-            b_idx = p % num_batches
-            buf = p % num_buffers
-            self.add_pending("load", ("vload", tmp_idx[buf], tmp_addr_idx_lds[b_idx]))
-            self.add_pending("load", ("vload", tmp_val[buf], tmp_addr_val_lds[b_idx]))
-
-        # Main loop
-        for global_idx in range(total_iterations):
-            b_idx = global_idx % num_batches
-            buf = global_idx % num_buffers
-            
+        # Loop tiling: process all rounds for each batch before moving to next
+        # This eliminates intermediate vload/vstore between rounds!
+        for b_idx in range(num_batches):
+            buf = b_idx % num_buffers
             curr_idx = tmp_idx[buf]
             curr_val = tmp_val[buf]
             curr_node_val = tmp_node_val[buf]
@@ -352,42 +345,46 @@ class KernelBuilder:
             t1 = hash_t1[buf]
             t2 = hash_t2[buf]
             curr_branch = branch_tmps[buf]
-
-            # Compute address and load node values
-            self.add_pending("valu", ("+", curr_addr_vec, forest_values_p_vec, curr_idx))
-            for vi in range(VLEN):
-                self.add_pending("load", ("load_offset", curr_node_val, curr_addr_vec, vi))
-
-            # XOR with node value
-            self.add_pending("valu", ("^", curr_val, curr_val, curr_node_val))
-
-            # Hash stages (reuse t1, t2 across stages - sequential dependency)
+            
+            # Load initial values once
+            self.add_pending("load", ("vload", curr_val, tmp_addr_val_lds[b_idx]))
+            # idx starts at 0 - we know this
+            
+            # === ROUND 0: Use cached root, no gather needed ===
+            self.add_pending("valu", ("^", curr_val, curr_val, root_vec))
             for i in range(len(HASH_STAGES)):
                 op1, _, op2, op3, _ = HASH_STAGES[i]
                 val1_vec, val3_vec = hash_const_vecs[i]
                 self.add_pending("valu", (op1, t1, curr_val, val1_vec))
                 self.add_pending("valu", (op3, t2, curr_val, val3_vec))
                 self.add_pending("valu", (op2, curr_val, t1, t2))
-
-            # Branch computation
             self.add_pending("valu", ("&", curr_branch[0], curr_val, one_const_vec))
-            self.add_pending("valu", ("<<", curr_branch[1], curr_idx, one_const_vec))
-            self.add_pending("valu", ("+", curr_branch[2], curr_branch[0], one_const_vec))
-            self.add_pending("valu", ("+", curr_idx, curr_branch[1], curr_branch[2]))
-            self.add_pending("valu", ("<", curr_branch[0], curr_idx, n_nodes_vec))
-            self.add_pending("flow", ("vselect", curr_idx, curr_branch[0], curr_idx, zero_const_vec))
-
-            # Store results
+            self.add_pending("valu", ("+", curr_idx, curr_branch[0], one_const_vec))
+            
+            # === ROUNDS 1 to (rounds-1): Full gather ===
+            for r in range(1, rounds):
+                self.add_pending("valu", ("+", curr_addr_vec, forest_values_p_vec, curr_idx))
+                for vi in range(VLEN):
+                    self.add_pending("load", ("load_offset", curr_node_val, curr_addr_vec, vi))
+                
+                self.add_pending("valu", ("^", curr_val, curr_val, curr_node_val))
+                for i in range(len(HASH_STAGES)):
+                    op1, _, op2, op3, _ = HASH_STAGES[i]
+                    val1_vec, val3_vec = hash_const_vecs[i]
+                    self.add_pending("valu", (op1, t1, curr_val, val1_vec))
+                    self.add_pending("valu", (op3, t2, curr_val, val3_vec))
+                    self.add_pending("valu", (op2, curr_val, t1, t2))
+                
+                self.add_pending("valu", ("&", curr_branch[0], curr_val, one_const_vec))
+                self.add_pending("valu", ("<<", curr_branch[1], curr_idx, one_const_vec))
+                self.add_pending("valu", ("+", curr_branch[2], curr_branch[0], one_const_vec))
+                self.add_pending("valu", ("+", curr_idx, curr_branch[1], curr_branch[2]))
+                self.add_pending("valu", ("<", curr_branch[0], curr_idx, n_nodes_vec))
+                self.add_pending("flow", ("vselect", curr_idx, curr_branch[0], curr_idx, zero_const_vec))
+            
+            # Store final results once
             self.add_pending("store", ("vstore", tmp_addr_idx_lds[b_idx], curr_idx))
             self.add_pending("store", ("vstore", tmp_addr_val_lds[b_idx], curr_val))
-
-            # Prefetch for iteration global_idx + num_buffers
-            next_global = global_idx + num_buffers
-            if next_global < total_iterations:
-                next_b = next_global % num_batches
-                next_buf = next_global % num_buffers
-                self.add_pending("load", ("vload", tmp_idx[next_buf], tmp_addr_idx_lds[next_b]))
-                self.add_pending("load", ("vload", tmp_val[next_buf], tmp_addr_val_lds[next_b]))
 
         self._flush_pending()
         self.add("flow", ("pause",))
